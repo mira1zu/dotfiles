@@ -77,7 +77,14 @@
 (use-package org
   :config
   (setq org-log-done 'time)
+  (setq org-cycle-separator-lines 1)
+  (add-hook 'org-mode-hook #'visual-line-mode)
+  (setq org-refile-targets '((org-agenda-files :maxlevel . 3)))
+  (setq org-refile-use-outline-path 'file)
+  (setq org-outline-path-complete-in-steps nil)
+  (setq org-archive-location (concat (expand-file-name "archive.org" org-directory) "::* From %s"))
   :bind (("C-c l" . org-store-link)
+         ("C-c A" . org-archive-subtree-default)
          ("C-c a" . org-agenda)
          ("C-c c" . org-capture)
          ("C-c o" . (lambda () (interactive) (dired org-directory)))))
