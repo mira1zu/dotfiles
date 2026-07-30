@@ -10,3 +10,7 @@
 
 # macOS
 .DS_Store
+
+# emacs
+.emacs.d/bookmarks
+.emacs.d/.persistent-scratch
