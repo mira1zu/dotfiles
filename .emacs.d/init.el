@@ -40,6 +40,12 @@
   :ensure t
   :config
   (defun my/apply-os-theme (appearance)
+    ;; gnus (loaded by mu4e) redefines gnus-group-news-low's baseline face
+    ;; after the theme first applies; reloading the theme afterward (e.g. via
+    ;; eval-buffer) then hits a spurious "inheritance cycle" error unless this
+    ;; face's :inherit is cleared first so the theme's own spec can reapply.
+    (when (facep 'gnus-group-news-low)
+      (set-face-attribute 'gnus-group-news-low nil :inherit 'unspecified))
     (pcase appearance
       ('light
        (load-theme 'gruvbox-light-medium t)
@@ -62,6 +68,7 @@
 ;;; Keybindings
 (global-set-key (kbd "s-<return>") #'toggle-frame-maximized)
 (global-set-key (kbd "C-c i") (lambda () (interactive) (find-file user-init-file)))
+(global-set-key (kbd "C-c e") #'eval-buffer)
 
 ;;; Windows
 (use-package ace-window
