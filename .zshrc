@@ -33,6 +33,8 @@ alias e='emacs -nw'
 alias less='less -i'
 alias k='kubectl'
 
+alias s='kitten ssh'
+
 # --- exports --- 
 export NVM_DIR="$HOME/.nvm"
 [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
@@ -60,3 +62,8 @@ setopt INC_APPEND_HISTORY
 
 HISTSIZE=10000000
 SAVEHIST=10000000
+
+setopt interactivecomments
+
+# free ^S for forward history search (disable XON/XOFF flow control)
+unsetopt FLOW_CONTROL
