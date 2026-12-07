@@ -8,8 +8,35 @@
 (require 'package)
 (add-to-list 'package-archives '("melpa" . "https://melpa.org/packages/") t)
 (package-initialize)
-(unless package-archive-contents
-  (package-refresh-contents))
+
+;; Startup never touches the network: `:ensure' only notes what is missing.
+;; New machine or new package: M-x my/install-packages, then restart Emacs.
+(defvar my/missing-packages nil)
+
+(defun my/note-missing-package (name args _state &optional _no-refresh)
+  (dolist (ensure args)
+    (let ((package (cond ((eq ensure t) (use-package-as-symbol name))
+                         ((consp ensure) (car ensure))
+                         (t ensure))))
+      (when (and package (not (package-installed-p package)))
+        (add-to-list 'my/missing-packages package)))))
+(setq use-package-ensure-function #'my/note-missing-package)
+
+(defun my/install-packages ()
+  "Install the packages that were missing at startup."
+  (interactive)
+  (package-refresh-contents)
+  (dolist (package my/missing-packages)
+    (with-demoted-errors "Install failed: %S"
+      (package-install package 'dont-select)))
+  (setq my/missing-packages (seq-remove #'package-installed-p my/missing-packages))
+  (message (if my/missing-packages "Still missing: %s" "All packages installed, restart Emacs")
+           my/missing-packages))
+
+(add-hook 'emacs-startup-hook
+          (lambda ()
+            (when my/missing-packages
+              (message "Missing packages: %s. Run M-x my/install-packages" my/missing-packages))))
 
 ;;; Custom — managed by Emacs, keep here
 (custom-set-variables
@@ -58,6 +85,7 @@
 
 ;;; Sane defaults
 (setq-default indent-tabs-mode nil)
+(setq sentence-end-double-space nil)
 (setq select-enable-clipboard t)
 (setq backup-directory-alist '(("." . "~/.emacs.d/backups")))
 (setq backup-by-copying t)
@@ -104,6 +132,13 @@
          ("C-c c" . org-capture)
          ("C-c o" . (lambda () (interactive) (dired org-directory)))))
 
+;;; HTTP client
+(use-package verb
+  :ensure t
+  :after org
+  :config
+  (define-key org-mode-map (kbd "C-c C-r") verb-command-map))
+
 (use-package markdown-mode
   :ensure t
   :mode ("README\\.md\\'" . gfm-mode)
@@ -115,9 +150,11 @@
          (markdown-mode . (lambda ()
                             (setq-local visual-fill-column-width 200)
                             (setq-local visual-fill-column-center-text t)
-                            (visual-fill-column-mode))))
-  :config
-  (use-package visual-fill-column :ensure t))
+                            (visual-fill-column-mode)))))
+
+(use-package visual-fill-column
+  :ensure t
+  :defer t)
 
 ;;; YAML
 (use-package yaml-mode
