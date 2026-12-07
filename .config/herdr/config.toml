@@ -1,0 +1,17 @@
+onboarding = false
+
+[update]
+channel = "stable"
+
+[keys]
+prefix = "ctrl+a"
+detach = "prefix+d"
+
+[ui]
+status_indicators = "symbols"
+
+[ui.sound]
+enabled = false
+
+[ui.toast]
+delivery = "terminal"
