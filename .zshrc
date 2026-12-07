@@ -45,6 +45,22 @@ jwt-decode() {
   jq -R 'split(".") |.[0:2] | map(@base64d) | map(fromjson)' <<< $1
 }
 
+# --- atuin: private history filters ---
+# Merges untracked regexes into the public atuin config.
+# Setup:
+#   1. mkdir -p ~/.config/atuin-local
+#   2. echo '.config/atuin-local/' >> ~/.cfg/info/exclude    # keep it out of the public repo
+#   3. create ~/.config/atuin-local/filters, one regex per line, single-quoted, trailing comma:
+#        'some-private-host',
+#        'internal-tool .*--token',
+#   4. exec zsh
+# Requires a line that is exactly `history_filter = [` in ~/.config/atuin/config.toml, above any [section].
+# Don't edit ~/.config/atuin-local/config.toml, it is regenerated on every shell start.
+if [[ -f ~/.config/atuin-local/filters ]]; then
+  export ATUIN_CONFIG_DIR=~/.config/atuin-local
+  sed "/^history_filter = \[/r $ATUIN_CONFIG_DIR/filters" ~/.config/atuin/config.toml >| $ATUIN_CONFIG_DIR/config.toml
+fi
+
 eval "$(atuin init zsh)"
 
 eval "$(starship init zsh)" 
