@@ -43,8 +43,6 @@ jwt-decode() {
   jq -R 'split(".") |.[0:2] | map(@base64d) | map(fromjson)' <<< $1
 }
 
-. "$HOME/.atuin/bin/env"
-
 eval "$(atuin init zsh)"
 
 eval "$(starship init zsh)" 
