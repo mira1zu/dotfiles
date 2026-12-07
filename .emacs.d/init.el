@@ -65,6 +65,14 @@
 (recentf-mode t)
 (which-key-mode)
 
+;;; Session restore
+(setq desktop-dirname user-emacs-directory
+      desktop-path (list user-emacs-directory)
+      desktop-restore-eager 10
+      desktop-save t
+      desktop-load-locked-desktop 'check-pid)
+(desktop-save-mode 1)
+
 ;;; Keybindings
 (global-set-key (kbd "s-<return>") #'toggle-frame-maximized)
 (global-set-key (kbd "C-c i") (lambda () (interactive) (find-file user-init-file)))
@@ -96,14 +104,18 @@
          ("C-c c" . org-capture)
          ("C-c o" . (lambda () (interactive) (dired org-directory)))))
 
-;;; Markdown
 (use-package markdown-mode
   :ensure t
   :mode ("README\\.md\\'" . gfm-mode)
-  :custom (markdown-hide-markup t)
-  :hook (markdown-mode . (lambda ()
-                           (visual-fill-column-mode)
-                           (setq visual-fill-column-center-text t)))
+  :custom
+  (markdown-hide-markup t)
+  ;; Native scaling, no ImageMagick needed.
+  (markdown-max-image-size '(nil . 450))
+  :hook ((markdown-mode . markdown-display-inline-images)
+         (markdown-mode . (lambda ()
+                            (setq-local visual-fill-column-width 200)
+                            (setq-local visual-fill-column-center-text t)
+                            (visual-fill-column-mode))))
   :config
   (use-package visual-fill-column :ensure t))
 
