@@ -1,0 +1,4 @@
+[alias]
+	log-pretty = log --graph --date=relative --pretty=format:'%C(yellow)%h%C(reset)%C(auto)%d%C(reset) %s %C(dim)- %an, %ad%C(reset)'
+[push]
+	autoSetupRemote = true
