@@ -1,0 +1,6 @@
+{{- /* `chezmoi init` asks once per machine and writes ~/.config/chezmoi/chezmoi.toml */ -}}
+# Ask before replacing files that already exist but chezmoi has never written.
+lessInteractive = true
+
+[data]
+starship_k8s = {{ promptBoolOnce . "starship_k8s" "Show Kubernetes in the prompt" }}

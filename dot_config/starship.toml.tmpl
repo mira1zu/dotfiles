@@ -15,9 +15,8 @@ format = "$symbol[$branch](bold yellow) "
 format = "[$all_status$ahead_behind]($style)"
 
 [kubernetes]
-disabled = false
+disabled = {{ not .starship_k8s }}
 format = "[$context](bold blue)[ \\($namespace\\)](yellow) "
-detect_env_vars = ['STARSHIP_K8S']
 detect_files = []
 detect_extensions = []
 detect_folders = []
