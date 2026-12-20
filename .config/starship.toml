@@ -17,6 +17,7 @@ format = "[$all_status$ahead_behind]($style)"
 [kubernetes]
 disabled = false
 format = "[$context](bold blue)[ \\($namespace\\)](yellow) "
+detect_env_vars = ['STARSHIP_K8S']
 detect_files = []
 detect_extensions = []
 detect_folders = []
