@@ -15,3 +15,9 @@ enabled = false
 
 [ui.toast]
 delivery = "terminal"
+
+[theme]
+name = "gruvbox"
+auto_switch = true
+light_name = "gruvbox-light"
+dark_name = "gruvbox"
