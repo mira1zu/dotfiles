@@ -120,7 +120,10 @@
 (use-package org
   :config
   (setq org-log-done 'time)
+  (setq org-log-into-drawer t)
+  (setq org-agenda-timegrid-use-ampm t)
   (setq org-cycle-separator-lines 1)
+  (setq org-blank-before-new-entry '((heading . t) (plain-list-item . nil)))
   (add-hook 'org-mode-hook #'visual-line-mode)
   (setq org-refile-targets '((org-agenda-files :maxlevel . 3)))
   (setq org-refile-use-outline-path 'file)
