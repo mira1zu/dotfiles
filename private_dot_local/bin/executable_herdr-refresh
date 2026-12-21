@@ -1,0 +1,458 @@
+#!/usr/bin/env python3
+"""Restart herdr agents that still run an old harness version, resuming their sessions.
+
+An agent is outdated if it started before its harness was last installed. Only agents
+that are idle, with an empty input box and no background shells, are restarted. The rest
+are listed with the reason; --queue restarts them as soon as they are free.
+
+Supporting another harness: add an entry to HARNESSES.
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+# A herdr keybinding runs with the server's PATH, which may lack these.
+os.environ["PATH"] = os.pathsep.join([os.environ.get("PATH", ""), str(Path.home() / ".local/bin"), "/opt/homebrew/bin"])
+
+HERDR = os.environ.get("HERDR_BIN_PATH") or shutil.which("herdr") or "herdr"
+EXIT_TIMEOUT = 20
+START_TIMEOUT = 60
+POLL_INTERVAL = 2
+
+# One queue per herdr server, since pane ids are only unique within one.
+SOCKET = os.environ.get("HERDR_SOCKET_PATH") or str(Path.home() / ".config/herdr/herdr.sock")
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "herdr-refresh"
+STATE = STATE_DIR / re.sub(r"\W+", "-", SOCKET).strip("-")
+
+
+class Skip(Exception):
+    """The agent was left untouched."""
+
+
+class Busy(Skip):
+    """The agent was left untouched, but can be restarted later."""
+
+
+class Failed(Exception):
+    """The agent was stopped, or may have been, and needs a look."""
+
+
+@dataclass
+class Harness:
+    resume: str  # flag that takes the session id or path
+    upgrade: list[str]
+    marker: Path | None = None  # rewritten on every install; default: the executable's symlink
+    drop: set[str] = field(default_factory=set)  # flags that pick or name a session
+    refuse: set[str] = field(default_factory=set)  # flags that can't be combined with resuming
+
+
+def claude_upgrade():
+    # A brew-installed claude can't update itself; the cask may be claude-code or claude-code@latest.
+    cask = re.search(r"/Caskroom/([^/]+)/", os.path.realpath(shutil.which("claude") or ""))
+    return ["brew", "upgrade", "--cask", cask[1]] if cask else ["claude", "update"]
+
+
+HARNESSES = {
+    "claude": Harness(
+        resume="--resume",
+        upgrade=claude_upgrade(),
+        drop={"-c", "--continue", "-r", "--resume", "--session-id", "--fork-session", "--from-pr", "-n", "--name"},
+        refuse={"-p", "--print", "-w", "--worktree", "--tmux", "--no-session-persistence", "--cloud", "--teleport"},
+    ),
+    "pi": Harness(
+        resume="--session",
+        upgrade=["pi", "update", "--self"],
+        marker=Path.home() / ".pi/agent/install/current-version",
+        drop={"-c", "--continue", "-r", "--resume", "--session", "--session-id", "--fork", "-n", "--name"},
+        refuse={"-p", "--print", "--mode", "--no-session"},
+    ),
+}
+
+
+def herdr(*args):
+    run = subprocess.run([HERDR, *args], capture_output=True, text=True)
+    if run.returncode:
+        raise RuntimeError(run.stderr.strip() or f"herdr {args[0]} failed")
+    return run.stdout
+
+
+def herdr_json(*args):
+    return json.loads(herdr(*args))["result"]
+
+
+def get_agent(pane):
+    try:
+        return herdr_json("agent", "get", pane)["agent"]
+    except RuntimeError:
+        return None
+
+
+def ps(field_name, pid):
+    env = {**os.environ, "LC_ALL": "C"}
+    return subprocess.run(["ps", "-o", f"{field_name}=", "-p", str(pid)], capture_output=True, text=True, env=env).stdout.strip()
+
+
+def is_ancestor(pid):
+    current = os.getpid()
+    while current > 1:
+        if current == pid:
+            return True
+        current = int(ps("ppid", current) or 0)
+    return False
+
+
+def installed_at(kind):
+    marker = HARNESSES[kind].marker
+    if not (marker and marker.exists()):
+        found = shutil.which(kind)
+        if not found:
+            raise Skip(f"{kind} is not on PATH")
+        marker = Path(found)
+    return marker.lstat().st_mtime
+
+
+def started_at(pid):
+    return datetime.strptime(ps("lstart", pid), "%a %b %d %H:%M:%S %Y").timestamp()
+
+
+def flag_arity(kind):
+    """Map each flag to '' | 'one' | 'optional' | 'many', as documented by `<kind> --help`."""
+    text = subprocess.run([kind, "--help"], capture_output=True, text=True).stdout
+    arity = {}
+    for line in text.splitlines():
+        m = re.match(r" {1,6}(-[\w-]+(?:, -[\w-]+)*)(?: ([<\[])([^>\]]*))?", line)
+        if m:
+            kind_of = "" if not m[2] else "many" if "..." in m[3] else "one" if m[2] == "<" else "optional"
+            arity.update(dict.fromkeys(m[1].split(", "), kind_of))
+    return arity
+
+
+def kept_flags(kind, argv):
+    """The original flags, minus the initial prompt and anything that selected a session."""
+    harness, arity, kept, i = HARNESSES[kind], flag_arity(kind), [], 0
+    while i < len(argv):
+        arg = argv[i]
+        i += 1
+        if arg == "--":
+            break
+        if not arg.startswith("-"):
+            continue  # initial prompt: resending it would start a new turn
+        flag = arg.split("=", 1)[0]
+        if flag in harness.refuse:
+            raise Skip(f"started with {flag}")
+        if flag not in arity:
+            raise Skip(f"unknown flag {flag}")
+        group = [arg]
+        if "=" not in arg and arity[flag]:
+            limit = len(argv) if arity[flag] == "many" else i + 1
+            must_take = arity[flag] == "one"
+            while i < min(limit, len(argv)) and (must_take or not argv[i].startswith("-")):
+                group.append(argv[i])
+                i += 1
+        if flag not in harness.drop:
+            kept += group
+    return kept
+
+
+def draft(pane):
+    """Text in the input box, which both harnesses draw between the last two horizontal rules."""
+    lines = [line.strip() for line in herdr("agent", "read", pane, "--source", "visible").splitlines()]
+    rules = [i for i, line in enumerate(lines) if line.startswith("───")]
+    if len(rules) < 2:
+        raise Busy("can't find its input box")
+    return " ".join(lines[rules[-2] + 1 : rules[-1]]).strip().removeprefix("❯").strip()
+
+
+def has_background_shell(pid):
+    children = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True).stdout.split()
+    return any("/shell-snapshots/" in ps("command", child) for child in children)
+
+
+def claude_transcript(session_id):
+    root = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    return next(root.glob(f"projects/*/{session_id}.jsonl"), None)
+
+
+def session_exists(kind, session):
+    if session["kind"] == "path":
+        return Path(session["value"]).exists()
+    return kind != "claude" or claude_transcript(session["value"]) is not None
+
+
+def has_waiting_loop(session):
+    """Whether a self-paced /loop is between iterations. Claude keeps its timer only in memory, so
+    restarting would end the loop; `/loop 5m` and other scheduled tasks are restored on resume."""
+    transcript = claude_transcript(session["value"])
+    if not transcript:
+        return False
+    for line in reversed(transcript.read_text().splitlines()):
+        if '"ScheduleWakeup"' not in line:
+            continue
+        entry = json.loads(line)
+        content = (entry.get("message") or {}).get("content")
+        for block in content if isinstance(content, list) else []:
+            if block.get("type") == "tool_use" and block.get("name") == "ScheduleWakeup":
+                if block["input"].get("stop"):
+                    return False
+                asked = datetime.fromisoformat(entry["timestamp"]).timestamp()
+                return asked + block["input"].get("delaySeconds", 0) + 90 > time.time()  # fires on a full minute
+    return False
+
+
+def plan(pane, include_current):
+    """Return (pid, shell command, note) for an agent that is safe to restart, or raise Skip."""
+    agent = get_agent(pane)
+    if not agent:
+        raise Skip("agent is gone")
+    kind = agent["agent"]
+    if kind not in HARNESSES:
+        raise Skip(f"{kind} is not supported")
+
+    info = herdr_json("pane", "process-info", "--pane", pane)["process_info"]
+    pid = info["foreground_process_group_id"]
+    process = next((p for p in info["foreground_processes"] if p["pid"] == pid), None)
+    if not process or os.path.basename(process.get("argv0", "")) != kind:
+        raise Busy(f"{kind} is not in the foreground")
+    if pid == info["shell_pid"]:
+        raise Skip("no shell underneath to restart it from")
+    if not include_current and started_at(pid) >= installed_at(kind):
+        raise Skip("up to date")
+
+    if agent["agent_status"] not in ("idle", "done"):
+        raise Busy(agent["agent_status"])
+    if is_ancestor(pid):
+        raise Busy("this command is running inside it")
+    if has_background_shell(pid):
+        raise Busy("has a background shell running")
+    if draft(pane):
+        raise Busy("has an unsent draft")
+    session = agent.get("agent_session")
+    if not session:
+        raise Skip("herdr doesn't know its session (see: herdr integration status)")
+
+    if kind == "claude" and has_waiting_loop(session):
+        raise Busy("has a self-paced /loop waiting")
+
+    argv, note = process.get("argv"), ""
+    if argv:
+        command = [kind, *kept_flags(kind, argv[1:])]
+    else:  # pi overwrites its process title, so its flags can't be read back
+        command, note = [kind], "original flags, if any, not kept"
+    if session_exists(kind, session):
+        command += [HARNESSES[kind].resume, session["value"]]
+    else:
+        note = "nothing to resume, started fresh"
+    return pid, shlex.join(command), note
+
+
+def wait_for(check, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if result := check():
+            return result
+        time.sleep(0.3)
+    return None
+
+
+def at_shell_prompt(pane):
+    info = herdr_json("pane", "process-info", "--pane", pane)["process_info"]
+    return info["foreground_process_group_id"] == info["shell_pid"]
+
+
+def restart(agent, include_current, dry_run):
+    pane = agent["pane_id"]
+    pid, command, note = plan(pane, include_current)
+    if dry_run:
+        return f"would run: {command}" + (f" ({note})" if note else "")
+
+    os.kill(pid, signal.SIGTERM)
+    if not wait_for(lambda: at_shell_prompt(pane), EXIT_TIMEOUT):
+        raise Failed(f"did not exit within {EXIT_TIMEOUT}s; to finish by hand: {command}")
+    time.sleep(0.5)  # let the shell draw its prompt
+    try:
+        herdr("pane", "run", pane, command)
+    except RuntimeError as e:
+        raise Failed(f"stopped, but could not start it again ({e}); run: {command}")
+
+    def ready():
+        now = get_agent(pane)
+        return now if now and now["agent_status"] in ("idle", "done", "blocked") and now.get("agent_session") else None
+
+    now = wait_for(ready, START_TIMEOUT)
+    if not now:
+        raise Failed(f"not ready after {START_TIMEOUT}s; if it isn't running: {command}")
+    if agent.get("name"):
+        herdr("agent", "rename", pane, agent["name"])
+    if now["agent_status"] == "blocked":
+        raise Failed("restarted, but is asking you something")
+    return "restarted" + (f" ({note})" if note else "")
+
+
+@contextmanager
+def queue():
+    """The queued restarts as {pane: include_current}, locked; changes are saved on exit."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(STATE.with_suffix(".json"), "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.seek(0)
+        text = f.read()
+        pending = json.loads(text or "{}")
+        yield pending
+        if json.dumps(pending) != text:
+            f.truncate(0)
+            f.write(json.dumps(pending))
+
+
+def start_watcher():
+    with open(STATE.with_suffix(".log"), "a") as log:
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--watch"],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+        )
+
+
+def mark(pane, kind):
+    """Show the queued restart in herdr's sidebar. It expires by itself if the watcher dies."""
+    ttl = str(POLL_INTERVAL * 5000)
+    herdr("pane", "report-metadata", pane, "--source", "herdr-refresh", "--display-agent", f"{kind} ↻ queued", "--ttl-ms", ttl)
+
+
+def unmark(pane):
+    try:
+        herdr("pane", "report-metadata", pane, "--source", "herdr-refresh", "--clear-display-agent")
+    except RuntimeError:
+        pass  # the pane is gone
+
+
+def watch():
+    """Restart queued agents as they become free, until the queue is empty."""
+    # Wait for a running watcher to finish, in case it was already exiting when the queue grew.
+    lock = open(STATE.with_suffix(".lock"), "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    free, server_failures = set(), 0
+    while True:
+        with queue() as pending:
+            todo = dict(pending)
+        if not todo:
+            return
+        try:
+            agents = {a["pane_id"]: a for a in herdr_json("agent", "list")["agents"]}
+            server_failures = 0
+        except RuntimeError as e:
+            server_failures += 1
+            if server_failures * POLL_INTERVAL > 60:
+                print(f"giving up: {e}", flush=True)
+                with queue() as pending:
+                    pending.clear()
+                return
+            time.sleep(POLL_INTERVAL)
+            continue
+
+        for pane, include_current in todo.items():
+            agent = agents.get(pane, {"pane_id": pane})
+            title = agent.get("terminal_title_stripped") or pane
+            try:
+                plan(pane, include_current)
+                if pane not in free:  # must be free twice in a row, so a pause between steps doesn't count
+                    free.add(pane)
+                    continue
+                message = restart(agent, include_current, dry_run=False)
+                if agent["agent_status"] == "done":  # restarting clears herdr's Done badge
+                    herdr("notification", "show", f"{title}: finished", "--body", "Restarted on the new version")
+            except Busy:
+                free.discard(pane)
+                mark(pane, agent["agent"])
+                continue
+            except Skip as e:
+                message = f"dropped: {e}"
+            except Exception as e:
+                message = f"failed: {e}"
+                herdr("notification", "show", f"{title}: restart failed", "--body", str(e))
+            print(f"{datetime.now():%F %T} {pane} {title}: {message}", flush=True)
+            unmark(pane)
+            with queue() as pending:
+                pending.pop(pane, None)
+        time.sleep(POLL_INTERVAL)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("panes", nargs="*", metavar="PANE", help="only these pane ids (default: every agent)")
+    parser.add_argument("-u", "--upgrade", action="store_true", help="first upgrade the harnesses that have open agents")
+    parser.add_argument("-n", "--dry-run", action="store_true", help="show what would happen, change nothing")
+    parser.add_argument("-a", "--all", action="store_true", help="also restart agents that are up to date")
+    parser.add_argument("-q", "--queue", action="store_true", help="restart busy agents as soon as they are free")
+    parser.add_argument("--cancel", action="store_true", help="empty the queue and exit")
+    parser.add_argument("--watch", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+
+    if args.watch:
+        return watch()
+    if args.cancel:
+        with queue() as pending:
+            print(f"cancelled {len(pending)} queued restart(s)")
+            for pane in pending:
+                unmark(pane)
+            pending.clear()
+        return
+
+    try:
+        agents = herdr_json("agent", "list")["agents"]
+    except (RuntimeError, OSError) as e:
+        sys.exit(f"herdr-refresh: can't list agents: {e}")
+    if missing := set(args.panes) - {a["pane_id"] for a in agents}:
+        sys.exit(f"herdr-refresh: no agent in {', '.join(sorted(missing))}")
+    agents = [a for a in agents if not args.panes or a["pane_id"] in args.panes]
+
+    failed = False
+    if args.upgrade:
+        for kind in sorted({a["agent"] for a in agents} & HARNESSES.keys()):
+            command = HARNESSES[kind].upgrade
+            print(f"$ {shlex.join(command)}", flush=True)
+            if not args.dry_run and subprocess.run(command).returncode:
+                failed = True
+                print(f"upgrading {kind} failed; still checking for outdated agents")
+        print()
+
+    def attempt(agent):
+        try:
+            return "✓", restart(agent, args.all, args.dry_run)
+        except Busy as e:
+            return ("…", f"queued: {e}") if args.queue else ("-", f"skipped: {e}")
+        except Skip as e:
+            return "-", f"skipped: {e}"
+        except Exception as e:
+            return "✗", str(e) or repr(e)
+
+    queued = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for agent, (symbol, message) in zip(agents, pool.map(attempt, agents)):
+            failed |= symbol == "✗"
+            if symbol == "…":
+                queued[agent["pane_id"]] = args.all
+            title = agent.get("terminal_title_stripped") or agent["agent"]
+            print(f"{symbol} {agent['pane_id']:<7} {title[:40]:<40}  {message}", flush=True)
+    if queued and not args.dry_run:
+        with queue() as pending:
+            pending.update(queued)
+        start_watcher()
+        print(f"\n{len(queued)} will restart when free. To cancel: herdr-refresh --cancel")
+    return failed
+
+
+if __name__ == "__main__":
+    sys.exit(main())
